@@ -31,14 +31,12 @@ Así cualquier cliente MCP puede analizar un video de TikTok o de cualquier otra
 | Herramienta | Qué hace |
 |---|---|
 | `watch_video(url, max_height=720, include_frames=True, max_frames=6)` | Devuelve metadatos, transcripción con marcas de tiempo, frames clave como imágenes y la ruta del MP4. Si el video combinado falla (a veces pasa con TikTok), usa solo el audio y la transcripción. |
-| `summarize_video_local(url)` | Hace lo mismo sin imágenes y resume la transcripción con un modelo local (Gemma 3 4B). Devuelve solo texto corto para ahorrar tokens. |
 
 ## Cómo funciona
 
 Está construido sobre [YTLoader](https://github.com/eltender1227/YTLoader) y reutiliza sus piezas, sin duplicarlas:
 
-`yt-dlp` para descargar, `ffmpeg` para extraer los frames, `whisper.cpp` para transcribir y `llama.cpp` con Gemma 3
-para los resúmenes. Todo se ejecuta en tu ordenador y el audio, el video y las transcripciones no se envían a ningún
+`yt-dlp` para descargar, `ffmpeg` para extraer los frames y `whisper.cpp` para transcribir. Todo se ejecuta en tu ordenador y el audio, el video y las transcripciones no se envían a ningún
 servicio externo. El transporte es `stdio`: `stdout` queda reservado al protocolo y los logs van a `stderr`.
 
 ## Instalación
@@ -48,7 +46,7 @@ pip install mcp yt-dlp
 ```
 
 Necesitas también `ffmpeg` en el PATH. Para transcribir videos sin subtítulos, `whisper-cli` y un modelo
-`ggml-base.bin`; para `summarize_video_local`, la IA local de YTLoader. YouTube necesita `deno` o `node`.
+`ggml-base.bin`. YouTube necesita `deno` o `node`.
 
 Funciona con `mcp` 1.x (FastMCP) y 2.x (MCPServer).
 
