@@ -18,3 +18,4 @@ error_log.txt
 temp/
 whisper/
 .pytest_cache/
+.mcp_token

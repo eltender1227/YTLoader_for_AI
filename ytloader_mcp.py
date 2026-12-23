@@ -3,7 +3,7 @@
 """
 YTLoader MCP: deja que una IA «vea» un video de TikTok, YouTube, Instagram, X, etc.
 
-Servidor MCP (transporte stdio) que reutiliza lo que YTLoader ya trae: yt-dlp, ffmpeg y Whisper local
+Servidor MCP (stdio por defecto; HTTP con --http para darle una URL pública) que reutiliza lo que YTLoader ya trae: yt-dlp, ffmpeg y Whisper local
 (whisper.cpp). Las funciones se importan de YTLoader.pyw y de ytl_mds/, no se copian.
 
 REGLA DE ORO DEL TRANSPORTE stdio: stdout es SOLO el protocolo MCP. Aquí nunca se usa print() y todo log va a
@@ -14,6 +14,8 @@ Herramienta:
 """
 from __future__ import annotations
 
+import argparse
+import asyncio
 import contextlib
 import hashlib
 import importlib.machinery
@@ -22,6 +24,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -119,6 +122,11 @@ def app():
 # ---------------------------------------------------------------------------------------------------------------
 # Utilidades
 # ---------------------------------------------------------------------------------------------------------------
+# Modo HTTP (URL pública): solo plataformas conocidas, un video a la vez y sin mostrar rutas del equipo.
+PUBLICO = False
+_TURNO = threading.Lock()
+
+
 class ErrorVideo(Exception):
     """Error esperable (enlace no soportado, falta de herramientas...). El mensaje es para la IA/usuario."""
 
@@ -405,6 +413,9 @@ def _procesar(url: str, max_height: int, include_frames: bool, max_frames: int) 
     url = (url or "").strip()
     if not re.match(r"^https?://", url, re.I):
         raise ErrorVideo("La URL debe empezar por http:// o https://.")
+    if PUBLICO and (not a.platform_key(url) or re.search(r"[\\@\s]", url.split("?")[0].split("/", 3)[2])):
+        # evita que alguien use el servidor para leer tu red local (router, NAS, localhost...)
+        raise ErrorVideo("Por la URL pública solo se admiten: " + ", ".join(n for n, _ in a.PLATFORMS.values()) + ".")
     motivo = a.motivo_bloqueo(url)       # misma lista de bloqueo que usa la aplicación
     if motivo:
         raise ErrorVideo(f"YTLoader no procesa este enlace: {motivo}.")
@@ -516,8 +527,15 @@ def _formato_texto(r: dict) -> str:
     return "\n".join(partes)
 
 
+def _sin_rutas(r: dict) -> dict:
+    """Para la URL pública: nombres de archivo en vez de rutas del equipo."""
+    nombre = lambda x: Path(x).name if x else None      # noqa: E731
+    return {**{k: v for k, v in r.items() if k != "cache_dir"}, "video_path": nombre(r["video_path"]),
+            "audio_path": nombre(r["audio_path"]), "frames": [{**f, "path": nombre(f["path"])} for f in r["frames"]]}
+
+
 @mcp.tool()
-def watch_video(url: str, max_height: int = 720, include_frames: bool = True, max_frames: int = 6) -> list:
+async def watch_video(url: str, max_height: int = 720, include_frames: bool = True, max_frames: int = 6) -> list:
     """Mira un video (TikTok, YouTube, Instagram, X, etc.) y devuelve lo necesario para opinar sobre él:
     metadatos, transcripción con marcas de tiempo, frames clave (imágenes) y la ruta local del MP4.
 
@@ -527,8 +545,14 @@ def watch_video(url: str, max_height: int = 720, include_frames: bool = True, ma
         include_frames: adjuntar imágenes de frames clave (para ver el contenido visual y el texto en pantalla).
         max_frames: máximo de frames (1-12, por defecto 6), repartidos uniformemente.
     """
+    # en un hilo aparte: el servidor sigue respondiendo (y manteniendo viva la conexión) mientras descarga
+    return await asyncio.to_thread(_ver, url, max_height, include_frames, max_frames)
+
+
+def _ver(url: str, max_height: int, include_frames: bool, max_frames: int) -> list:
     try:
-        r = _procesar(url, max_height, include_frames, max_frames)
+        with _TURNO:
+            r = _procesar(url, max_height, include_frames, max_frames)
     except ErrorVideo as exc:
         msg = f"ERROR: {exc}" + ("\n" + "\n".join(f"- {p}" for p in exc.pistas) if exc.pistas else "")
         return [msg]
@@ -537,8 +561,11 @@ def watch_video(url: str, max_height: int = 720, include_frames: bool = True, ma
     except Exception as exc:      # noqa: BLE001
         log.exception("watch_video falló")
         return [f"ERROR inesperado: {type(exc).__name__}: {exc}"]
+    frames = r["frames"]
+    if PUBLICO:
+        r = _sin_rutas(r)
     contenido: list = [_formato_texto(r)]
-    for f in r["frames"]:
+    for f in frames:
         try:
             contenido.append(Image(path=f["path"]))
         except Exception:     # noqa: BLE001 - el cliente igual tiene la ruta en el texto
@@ -550,7 +577,50 @@ def watch_video(url: str, max_height: int = 720, include_frames: bool = True, ma
     return contenido
 
 
+def _token() -> str:
+    """Clave secreta que forma parte de la URL. Se crea una vez en .mcp_token (bórralo para cambiarla)."""
+    t = os.environ.get("YTLOADER_MCP_TOKEN", "").strip()
+    archivo = AQUI / ".mcp_token"
+    if not t and archivo.is_file():
+        t = archivo.read_text(encoding="utf-8").strip()
+    if not t:
+        t = secrets.token_urlsafe(32)
+        archivo.touch(mode=0o600)
+        archivo.write_text(t, encoding="utf-8")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{24,}", t):
+        raise SystemExit("La clave debe tener al menos 24 caracteres: letras, números, «-» o «_».")
+    return t
+
+
+def _servir_http(puerto: int) -> None:
+    global PUBLICO
+    import uvicorn
+    from mcp.server.transport_security import TransportSecuritySettings
+    PUBLICO = True
+    ruta = f"/{_token()}/mcp"
+    # El túnel llega con su propio dominio en Host; quien protege el acceso es la clave de la ruta.
+    seguridad = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    if hasattr(mcp.settings, "streamable_http_path"):       # mcp 1.x
+        mcp.settings.streamable_http_path = ruta
+        mcp.settings.stateless_http = True
+        mcp.settings.transport_security = seguridad
+        aplicacion = mcp.streamable_http_app()
+    else:                                                   # mcp 2.x
+        aplicacion = mcp.streamable_http_app(streamable_http_path=ruta, stateless_http=True, transport_security=seguridad)
+    log.info("YTLoader MCP en http://127.0.0.1:%s (solo este equipo; usa un túnel para publicarlo)", puerto)
+    print(f"\n  Tu URL para la IA:  https://TU-DOMINIO-DEL-TUNEL{ruta}\n"
+          "  Es secreta: quien la tenga puede usar tu servidor.\n", file=sys.stderr, flush=True)
+    uvicorn.run(aplicacion, host="127.0.0.1", port=puerto, access_log=False, log_level="warning")
+
+
 def main() -> None:
+    p = argparse.ArgumentParser(description="Servidor MCP de YTLoader")
+    p.add_argument("--http", action="store_true", help="servir por HTTP (para una URL pública) en vez de stdio")
+    p.add_argument("--port", type=int, default=8000, help="puerto del modo HTTP (8000)")
+    args = p.parse_args()
+    if args.http:
+        _servir_http(args.port)
+        return
     log.info("YTLoader MCP arrancando (stdio). Caché: %s", CACHE_DIR)
     mcp.run(transport="stdio")
 
