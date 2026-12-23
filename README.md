@@ -146,3 +146,7 @@ plataforma, abre un issue con el log (`YTLOADER_MCP_LOG=log.txt`).
 ## Aviso
 
 Úsalo solo con contenido que tengas derecho a descargar y analizar, y respeta los términos de cada plataforma.
+
+## Licencia
+
+[MIT](LICENSE)
